@@ -6,6 +6,7 @@ import {
 import {
   carryOver,
   createLlmClient,
+  LlmExtractError,
   MissingLlmKeyError,
   parsePdf,
   processLlmResult,
@@ -21,34 +22,47 @@ export type ExtractDeps = {
 };
 
 /**
- * Wait until every earlier version of the same document is terminal
- * (extracted | failed) so carry-over sees a finished predecessor.
+ * An earlier version is still queued or extracting, so carry-over cannot
+ * run yet. The worker delays the BullMQ job instead of holding a slot.
  */
-async function waitForPriorVersions(documentId: string, number: number) {
-  const maxWaitMs = 5 * 60 * 1000;
-  const started = Date.now();
-  while (Date.now() - started < maxWaitMs) {
-    const blocking = await prisma.documentVersion.count({
-      where: {
-        documentId,
-        number: { lt: number },
-        status: { in: ["queued", "extracting"] },
-      },
-    });
-    if (blocking === 0) return;
-    await new Promise((r) => setTimeout(r, 1000));
-  }
-  throw new Error(
-    `Timed out waiting for prior versions of document ${documentId} to finish`,
-  );
+export async function priorVersionsPending(
+  documentId: string,
+  number: number,
+): Promise<boolean> {
+  const blocking = await prisma.documentVersion.count({
+    where: {
+      documentId,
+      number: { lt: number },
+      status: { in: ["queued", "extracting"] },
+    },
+  });
+  return blocking > 0;
+}
+
+async function releaseClaim(versionId: string): Promise<void> {
+  await prisma.documentVersion.update({
+    where: { id: versionId },
+    data: { status: "queued", lockedAt: null },
+  });
 }
 
 export async function processExtractionJob(
   versionId: string,
   deps: ExtractDeps = {},
-): Promise<"skipped" | "extracted" | "failed"> {
+): Promise<"skipped" | "extracted" | "failed" | "delay"> {
   if (await isAlreadyExtracted(versionId)) {
     return "skipped";
+  }
+
+  const preview = await prisma.documentVersion.findUnique({
+    where: { id: versionId },
+    select: { documentId: true, number: true, status: true },
+  });
+  if (!preview) return "skipped";
+
+  if (await priorVersionsPending(preview.documentId, preview.number)) {
+    if (preview.status === "extracting") await releaseClaim(versionId);
+    return "delay";
   }
 
   const claimed = await claimVersion(versionId);
@@ -63,7 +77,10 @@ export async function processExtractionJob(
     include: { document: true },
   });
 
-  await waitForPriorVersions(version.documentId, version.number);
+  if (await priorVersionsPending(version.documentId, version.number)) {
+    await releaseClaim(versionId);
+    return "delay";
+  }
 
   const llm = deps.llm ?? createLlmClient();
   let runId: string | null = null;
@@ -171,6 +188,10 @@ export async function processExtractionJob(
         : err instanceof Error
           ? err.message
           : String(err);
+    const prompt =
+      err instanceof LlmExtractError ? err.prompt : "(failed before prompt)";
+    const rawResponse =
+      err instanceof LlmExtractError ? (err.rawResponse ?? null) : null;
 
     if (runId) {
       await prisma.extractionRun.update({
@@ -178,6 +199,7 @@ export async function processExtractionJob(
         data: {
           status: "failed",
           errorMessage: message,
+          rawResponse: rawResponse ?? undefined,
           finishedAt: new Date(),
         },
       });
@@ -186,7 +208,8 @@ export async function processExtractionJob(
         data: {
           documentVersionId: versionId,
           model: llm.modelName,
-          prompt: "(failed before prompt)",
+          prompt,
+          rawResponse,
           status: "failed",
           errorMessage: message,
           finishedAt: new Date(),

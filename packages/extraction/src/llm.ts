@@ -13,10 +13,24 @@ export type LlmClient = {
   ): Promise<{ prompt: string; result: LlmExtractionResult; rawResponse: string }>;
 };
 
-export class MissingLlmKeyError extends Error {
-  constructor() {
+/** LLM call failed after the prompt was built. The prompt is kept for the run log. */
+export class LlmExtractError extends Error {
+  readonly prompt: string;
+  readonly rawResponse?: string;
+
+  constructor(message: string, prompt: string, rawResponse?: string) {
+    super(message);
+    this.name = "LlmExtractError";
+    this.prompt = prompt;
+    this.rawResponse = rawResponse;
+  }
+}
+
+export class MissingLlmKeyError extends LlmExtractError {
+  constructor(prompt = "(failed before prompt)") {
     super(
       "No LLM API key configured. Set GEMINI_API_KEY (free at aistudio.google.com) or OPENAI_API_KEY.",
+      prompt,
     );
     this.name = "MissingLlmKeyError";
   }
@@ -39,8 +53,10 @@ export function createLlmClient(): LlmClient {
   }
   return {
     modelName: "none",
-    async extract() {
-      throw new MissingLlmKeyError();
+    async extract(documentType, parsedText) {
+      throw new MissingLlmKeyError(
+        buildExtractionPrompt(documentType, parsedText),
+      );
     },
   };
 }
@@ -53,34 +69,34 @@ function createGeminiClient(apiKey: string, model: string): LlmClient {
       const schema = extractionJsonSchema(documentType);
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
 
-      const res = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          contents: [{ role: "user", parts: [{ text: prompt }] }],
-          generationConfig: {
-            responseMimeType: "application/json",
-            responseSchema: toGeminiSchema(schema),
-            temperature: 0,
-          },
-        }),
-      });
+      const res = await requestModel(
+        "Gemini",
+        prompt,
+        url,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [{ role: "user", parts: [{ text: prompt }] }],
+            generationConfig: {
+              responseMimeType: "application/json",
+              responseSchema: toGeminiSchema(schema),
+              temperature: 0,
+            },
+          }),
+        },
+      );
 
-      if (!res.ok) {
-        const body = await res.text();
-        throw new Error(`Gemini API error ${res.status}: ${body}`);
-      }
-
-      const data = (await res.json()) as {
+      const data = await readJson<{
         candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-      };
+      }>(res, prompt, "Gemini");
       const rawResponse =
         data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? "").join("") ??
         "";
       if (!rawResponse) {
-        throw new Error("Gemini returned empty response");
+        throw new LlmExtractError("Gemini returned empty response", prompt);
       }
-      const result = JSON.parse(rawResponse) as LlmExtractionResult;
+      const result = parseStructuredJson(rawResponse, prompt, "Gemini");
       return { prompt, result, rawResponse };
     },
   };
@@ -93,50 +109,107 @@ function createOpenAiClient(apiKey: string, model: string): LlmClient {
       const prompt = buildExtractionPrompt(documentType, parsedText);
       const schema = extractionJsonSchema(documentType);
 
-      const res = await fetch("https://api.openai.com/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          model,
-          temperature: 0,
-          messages: [
-            {
-              role: "system",
-              content:
-                "You extract structured fields from documents. Respond with JSON only.",
-            },
-            { role: "user", content: prompt },
-          ],
-          response_format: {
-            type: "json_schema",
-            json_schema: {
-              name: "extraction",
-              strict: true,
-              schema,
-            },
+      const res = await requestModel(
+        "OpenAI",
+        prompt,
+        "https://api.openai.com/v1/chat/completions",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${apiKey}`,
           },
-        }),
-      });
+          body: JSON.stringify({
+            model,
+            temperature: 0,
+            messages: [
+              {
+                role: "system",
+                content:
+                  "You extract structured fields from documents. Respond with JSON only.",
+              },
+              { role: "user", content: prompt },
+            ],
+            response_format: {
+              type: "json_schema",
+              json_schema: {
+                name: "extraction",
+                strict: true,
+                schema,
+              },
+            },
+          }),
+        },
+      );
 
-      if (!res.ok) {
-        const body = await res.text();
-        throw new Error(`OpenAI API error ${res.status}: ${body}`);
-      }
-
-      const data = (await res.json()) as {
+      const data = await readJson<{
         choices?: Array<{ message?: { content?: string } }>;
-      };
+      }>(res, prompt, "OpenAI");
       const rawResponse = data.choices?.[0]?.message?.content ?? "";
       if (!rawResponse) {
-        throw new Error("OpenAI returned empty response");
+        throw new LlmExtractError("OpenAI returned empty response", prompt);
       }
-      const result = JSON.parse(rawResponse) as LlmExtractionResult;
+      const result = parseStructuredJson(rawResponse, prompt, "OpenAI");
       return { prompt, result, rawResponse };
     },
   };
+}
+
+async function requestModel(
+  provider: string,
+  prompt: string,
+  url: string,
+  init: RequestInit,
+): Promise<Response> {
+  let res: Response;
+  try {
+    res = await fetch(url, init);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new LlmExtractError(`${provider} request failed: ${detail}`, prompt);
+  }
+  if (!res.ok) {
+    const body = await res.text();
+    throw new LlmExtractError(
+      `${provider} API error ${res.status}: ${body}`,
+      prompt,
+      body,
+    );
+  }
+  return res;
+}
+
+async function readJson<T>(
+  res: Response,
+  prompt: string,
+  provider: string,
+): Promise<T> {
+  try {
+    return (await res.json()) as T;
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new LlmExtractError(
+      `${provider} returned an unreadable body: ${detail}`,
+      prompt,
+    );
+  }
+}
+
+function parseStructuredJson(
+  raw: string,
+  prompt: string,
+  provider: string,
+): LlmExtractionResult {
+  try {
+    return JSON.parse(raw) as LlmExtractionResult;
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new LlmExtractError(
+      `${provider} returned invalid JSON: ${detail}`,
+      prompt,
+      raw,
+    );
+  }
 }
 
 /** Gemini uses a slightly different schema shape (uppercase types, etc.). */

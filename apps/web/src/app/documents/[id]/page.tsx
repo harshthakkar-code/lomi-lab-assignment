@@ -77,7 +77,7 @@ function FieldCard({
         <div className="field-key">{value.fieldKey}</div>
         <div>
           {carried && <span className="tag">carried over</span>}
-          {value.isGap && !carried && (
+          {value.isGap && (
             <span className="tag" style={{ color: "var(--gap)" }}>
               gap · {value.gapReason}
             </span>
@@ -109,6 +109,9 @@ function FieldCard({
             <>
               {" "}
               · reviewed as <em>{value.previous.review.decision}</em>
+              {value.previous.review.note
+                ? ` (${value.previous.review.note})`
+                : ""}
             </>
           )}
           {value.previous.evidence && (
@@ -119,43 +122,41 @@ function FieldCard({
         </div>
       )}
 
-      {!carried && (
-        <div className="actions">
-          {!value.isGap && (
+      <div className="actions">
+        {!value.isGap && (
+          <button
+            className="primary"
+            disabled={busy || value.review?.decision === "approved"}
+            onClick={() => void approve()}
+          >
+            Approve
+          </button>
+        )}
+        <button disabled={busy} onClick={() => setCorrecting((c) => !c)}>
+          Correct
+        </button>
+        {correcting && (
+          <div className="correct-form">
+            <input
+              value={correction}
+              onChange={(e) => setCorrection(e.target.value)}
+              placeholder="Corrected value"
+            />
+            <input
+              value={note}
+              onChange={(e) => setNote(e.target.value)}
+              placeholder="Note (optional)"
+            />
             <button
               className="primary"
-              disabled={busy || value.review?.decision === "approved"}
-              onClick={() => void approve()}
+              disabled={busy || !correction.trim()}
+              onClick={() => void correct()}
             >
-              Approve
+              Save correction
             </button>
-          )}
-          <button disabled={busy} onClick={() => setCorrecting((c) => !c)}>
-            Correct
-          </button>
-          {correcting && (
-            <div className="correct-form">
-              <input
-                value={correction}
-                onChange={(e) => setCorrection(e.target.value)}
-                placeholder="Corrected value"
-              />
-              <input
-                value={note}
-                onChange={(e) => setNote(e.target.value)}
-                placeholder="Note (optional)"
-              />
-              <button
-                className="primary"
-                disabled={busy || !correction.trim()}
-                onClick={() => void correct()}
-              >
-                Save correction
-              </button>
-            </div>
-          )}
-        </div>
-      )}
+          </div>
+        )}
+      </div>
     </article>
   );
 }
@@ -164,36 +165,42 @@ export default function DocumentPage() {
   const params = useParams<{ id: string }>();
   const id = params.id;
   const [doc, setDoc] = useState<DocumentDetail | null>(null);
+  const [selectedVersion, setSelectedVersion] = useState<number | undefined>(
+    undefined,
+  );
   const [error, setError] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
 
   const refresh = useCallback(async () => {
     try {
-      const data = await getDocument(id);
+      const data = await getDocument(id, selectedVersion);
       setDoc(data);
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
-  }, [id]);
+  }, [id, selectedVersion]);
 
   useEffect(() => {
     void refresh();
   }, [refresh]);
 
+  const anyWorking = doc?.versions.some(
+    (v) => v.status === "queued" || v.status === "extracting",
+  );
+
   useEffect(() => {
-    const status = doc?.version.status;
-    if (status !== "queued" && status !== "extracting") return;
+    if (!anyWorking) return;
     const t = setInterval(() => void refresh(), 2000);
     return () => clearInterval(t);
-  }, [doc?.version.status, refresh]);
+  }, [anyWorking, refresh]);
 
   async function onNewVersion(file: File | null) {
     if (!file) return;
     setUploading(true);
     try {
-      await uploadVersion(id, file);
-      await refresh();
+      const created = await uploadVersion(id, file);
+      setSelectedVersion(created.version.number);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -243,13 +250,34 @@ export default function DocumentPage() {
         <div className="progress">
           {doc.progress.pending} pending · {doc.progress.approved} approved ·{" "}
           {doc.progress.corrected} corrected · {doc.progress.carriedOver}{" "}
-          carried over
+          carried over · {doc.progress.gaps} gaps
         </div>
       </header>
+
+      {doc.versions.length > 1 && (
+        <div className="version-switch" role="tablist" aria-label="Versions">
+          {doc.versions.map((v) => (
+            <button
+              key={v.id}
+              type="button"
+              aria-current={v.number === doc.version.number ? "true" : undefined}
+              onClick={() => setSelectedVersion(v.number)}
+            >
+              v{v.number} · {v.status}
+            </button>
+          ))}
+        </div>
+      )}
 
       {working && (
         <div className="banner working">
           Extraction in progress. This page refreshes every 2 seconds.
+        </div>
+      )}
+
+      {!working && anyWorking && (
+        <div className="banner working">
+          Another version is still extracting. This page keeps refreshing.
         </div>
       )}
 
@@ -258,7 +286,9 @@ export default function DocumentPage() {
           Extraction failed: {doc.version.errorMessage ?? "unknown error"}
           <button
             style={{ marginLeft: "0.75rem" }}
-            onClick={() => void retryDocument(id).then(refresh)}
+            onClick={() =>
+              void retryDocument(id, doc.version.number).then(refresh)
+            }
           >
             Retry
           </button>
@@ -281,6 +311,13 @@ export default function DocumentPage() {
           carry-over.
         </span>
       </section>
+
+      {doc.version.parsedText && (
+        <details className="source">
+          <summary>Version {doc.version.number} source text</summary>
+          <pre>{doc.version.parsedText}</pre>
+        </details>
+      )}
 
       {doc.version.status === "extracted" ? (
         <div className="fields">

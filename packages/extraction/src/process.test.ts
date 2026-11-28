@@ -65,6 +65,27 @@ describe("processLlmResult", () => {
     expect(total.normalizedValue).toBe("5230.29");
   });
 
+  it("keeps the model's gap reason with the gap code", () => {
+    const rows = processLlmResult("invoice", "Invoice Number: INV-1", {
+      fields: [
+        {
+          field: "due_date",
+          value: null,
+          evidence: null,
+          gap: true,
+          gapReason: "No due date is printed on the invoice",
+        },
+      ],
+    });
+    const due = rows.find((r) => r.fieldKey === "due_date")!;
+    expect(due.isGap).toBe(true);
+    expect(due.normalizedValue).toBeNull();
+    expect(due.rawValue).toBeNull();
+    expect(due.gapReason).toBe(
+      "not_found: No due date is printed on the invoice",
+    );
+  });
+
   it("ignores unknown field keys from the model", () => {
     const rows = processLlmResult("invoice", "x", {
       fields: [

@@ -1,4 +1,4 @@
-import { Worker } from "bullmq";
+import { DelayedError, Worker } from "bullmq";
 import {
   createExtractionQueue,
   createRedisConnection,
@@ -9,6 +9,9 @@ import { createLlmClient } from "@doc-review/extraction";
 import { markVersionFailed, processExtractionJob } from "./extract.js";
 import { reconcileOrphanedVersions, startReconciler } from "./reconcile.js";
 
+/** How long a newer version waits before checking the previous one again. */
+const PRIOR_VERSION_DELAY_MS = 3_000;
+
 async function main() {
   const redis = createRedisConnection();
   const queue = createExtractionQueue(redis);
@@ -18,9 +21,17 @@ async function main() {
 
   const worker = new Worker<ExtractionJobData>(
     EXTRACTION_QUEUE,
-    async (job) => {
+    async (job, token) => {
       console.log(`[worker] extract ${job.data.versionId} (attempt ${job.attemptsMade + 1})`);
-      return processExtractionJob(job.data.versionId, { llm });
+      const result = await processExtractionJob(job.data.versionId, { llm });
+      if (result === "delay") {
+        if (!token) {
+          throw new Error("cannot delay extraction without a worker lock token");
+        }
+        await job.moveToDelayed(Date.now() + PRIOR_VERSION_DELAY_MS, token);
+        throw new DelayedError();
+      }
+      return result;
     },
     {
       connection: redis,
@@ -30,6 +41,7 @@ async function main() {
 
   worker.on("failed", async (job, err) => {
     if (!job) return;
+    if (err instanceof DelayedError || err.name === "DelayedError") return;
     const maxAttempts = job.opts.attempts ?? 3;
     if (job.attemptsMade >= maxAttempts) {
       console.error(

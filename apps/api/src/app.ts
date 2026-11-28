@@ -17,6 +17,7 @@ import {
 import type { Queue } from "bullmq";
 import type { ExtractionJobData } from "@doc-review/db";
 import type { Redis } from "ioredis";
+import { shouldShowPrevious } from "./previous.js";
 import { computeProgress } from "./progress.js";
 import { isPdf, savePdf } from "./storage.js";
 
@@ -216,6 +217,12 @@ export async function buildApp(deps: ApiDeps = {}): Promise<{
       return reply.status(404).send({ error: "version not found" });
     }
 
+    const versions = await prisma.documentVersion.findMany({
+      where: { documentId: id },
+      orderBy: { number: "asc" },
+      select: { id: true, number: true, status: true },
+    });
+
     const previousVersion =
       version.number > 1
         ? await prisma.documentVersion.findFirst({
@@ -237,12 +244,21 @@ export async function buildApp(deps: ApiDeps = {}): Promise<{
 
     const values = version.values.map((v) => {
       const prev = prevByKey.get(v.fieldKey) ?? null;
-      const showPrevious =
-        !v.review &&
-        prev != null &&
-        (prev.normalizedValue !== v.normalizedValue ||
-          prev.evidence !== v.evidence ||
-          prev.isGap !== v.isGap);
+      const showPrevious = shouldShowPrevious(
+        {
+          evidenceLine: v.evidenceLine,
+          normalizedValue: v.normalizedValue,
+          isGap: v.isGap,
+          review: v.review ? { carriedOver: v.review.carriedOver } : null,
+        },
+        prev
+          ? {
+              evidenceLine: prev.evidenceLine,
+              normalizedValue: prev.normalizedValue,
+              isGap: prev.isGap,
+            }
+          : null,
+      );
 
       return {
         id: v.id,
@@ -273,6 +289,7 @@ export async function buildApp(deps: ApiDeps = {}): Promise<{
                 evidence: prev.evidence,
                 isGap: prev.isGap,
                 gapReason: prev.gapReason,
+                evidenceLine: prev.evidenceLine,
                 review: prev.review
                   ? {
                       decision: prev.review.decision,
@@ -289,6 +306,7 @@ export async function buildApp(deps: ApiDeps = {}): Promise<{
       id: document.id,
       type: document.type,
       title: document.title,
+      versions,
       version: {
         id: version.id,
         number: version.number,
@@ -323,10 +341,22 @@ export async function buildApp(deps: ApiDeps = {}): Promise<{
 
   app.post("/documents/:id/retry", async (req, reply) => {
     const { id } = req.params as { id: string };
-    const version = await prisma.documentVersion.findFirst({
-      where: { documentId: id },
-      orderBy: { number: "desc" },
-    });
+    const versionParam = (req.query as { version?: string }).version;
+    let version;
+    if (versionParam) {
+      const number = Number(versionParam);
+      if (!Number.isInteger(number)) {
+        return reply.status(400).send({ error: "version must be an integer" });
+      }
+      version = await prisma.documentVersion.findUnique({
+        where: { documentId_number: { documentId: id, number } },
+      });
+    } else {
+      version = await prisma.documentVersion.findFirst({
+        where: { documentId: id },
+        orderBy: { number: "desc" },
+      });
+    }
     if (!version) {
       return reply.status(404).send({ error: "document not found" });
     }

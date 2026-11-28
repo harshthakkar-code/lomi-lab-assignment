@@ -22,9 +22,10 @@ export async function reconcileOrphanedVersions(
   let requeued = 0;
   for (const v of versions) {
     const job = await queue.getJob(jobIdForVersion(v.id));
+    const state = job ? await job.getState() : "unknown";
+    // "delayed" is a newer version waiting on an earlier one. Leave that job.
     const needsJob =
-      !job ||
-      ["completed", "failed", "unknown"].includes(await job.getState());
+      !job || ["completed", "failed", "unknown"].includes(state);
 
     if (!needsJob) continue;
 

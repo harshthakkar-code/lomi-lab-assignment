@@ -28,7 +28,7 @@ This brings up Postgres, Redis, migrates, seeds **version 1** of the three fixtu
 1. Wait until the three seeded docs show status `extracted` (polls every 2s while work is in flight).
 2. Open **Invoice — Meridian Office Supplies**. Approve a couple of unchanged fields (invoice number, vendor).
 3. On that page, **Upload new version** and choose `fixtures/documents/invoice-001.v2.pdf`.
-4. After re-extraction: `due_date` and `total_amount` are pending with the previous value beside them; the other three fields are **carried over**.
+4. After re-extraction: `due_date` and `total_amount` are pending with the previous value beside them; the other three fields are **carried over**. Use the version switcher to open version 1 again — its quotes stay tied to version 1's text.
 
 Without an API key, seeded docs land in `failed` with a clear error and a **Retry** button — that failure path is intentional.
 
@@ -67,7 +67,7 @@ Task pipeline (`turbo.json`): `build` / `lint` / `test` all `dependsOn: ["^build
 - **Document** — stable id, type (`invoice | lease | market_report`), title.
 - **DocumentVersion** — numbered PDF, `storagePath`, `parsedText`, status (`queued | extracting | extracted | failed`), `lockedAt` (Postgres claim).
 - **ExtractionRun** — prompt + raw LLM response per attempt (debug).
-- **ExtractedValue** — one row per expected field for that version. Unique `(versionId, fieldKey)`. Gaps store `value: null` + `gapReason`. Evidence is a verbatim slice of **that version's** `parsedText`, with offsets and a snapped source line.
+- **ExtractedValue** — one row per expected field for that version. Unique `(versionId, fieldKey)`. Gaps store `value: null` + `gapReason`. The reason keeps the code (`not_found`, `evidence_not_in_source`, `unparseable`) and, when the model gave one, its explanation (`not_found: …`). Evidence is a verbatim slice of **that version's** `parsedText`, with offsets and a snapped source line.
 - **Review** — human decision beside an immutable extracted value. Approve or correct (`correctedValue` + optional note). Carry-over copies a review onto the new value and sets `carriedOver` + `carriedFromReviewId`.
 
 Versions are never deleted. Reviewing version N always uses version N's text, even after N+1 exists (`GET /documents/:id?version=N`).
@@ -81,7 +81,7 @@ Versions are never deleted. Reviewing version N always uses version N's text, ev
 **Consistency when something fails**
 
 1. **Upload** writes the file + `queued` row, enqueues, returns **202**. Never calls the LLM.
-2. **Claim** is a conditional `UPDATE` in Postgres (`queued` / `failed` / stale `extracting`). Zero rows → another worker owns it.
+2. **Claim** is a conditional `UPDATE` in Postgres (`queued` / `failed` / stale `extracting`). Zero rows → another worker owns it. A newer version whose predecessor is still `queued` or `extracting` is **delayed in Redis** and left `queued` in Postgres, so it does not occupy a worker slot.
 3. **Success** writes parsed text, all values (upsert), carry-over reviews, run row, and `extracted` in **one transaction**. Crash mid-flight leaves `extracting`; retry is idempotent.
 4. **Already extracted** → job exits without calling the LLM.
 5. **Failure** after BullMQ retries → status `failed` + message; `POST /documents/:id/retry` re-queues.
@@ -98,7 +98,7 @@ Versions are never deleted. Reviewing version N always uses version N's text, ev
 | LLM | Gemini free tier (`GEMINI_API_KEY`), OpenAI fallback | Brief allows any structured-output provider; free tier covers the fixtures. Interface is swappable |
 | Review model | Values immutable; Review row holds approve/correct | Clear audit trail; UI shows corrected value when present |
 | Gaps | Correct allowed; approve rejected | A gap is not “as-is” |
-| New version while prior extracting | Accept as `queued`; worker waits until prior is terminal | Never discard work; carry-over always sees a finished predecessor |
+| New version while prior extracting | Accept as `queued`; the job is delayed until the prior version is terminal | Never discard work, and do not hold a worker slot while waiting. Carry-over always sees a finished predecessor |
 | “Unchanged” evidence | Snap quote to source line; carry when lines match. Approvals also require matching normalized value | Survives surrounding text shifting (invoice v2); different LLM normalization of same line goes pending |
 
 ## API
@@ -111,7 +111,7 @@ Versions are never deleted. Reviewing version N always uses version N's text, ev
 | `GET` | `/documents/:id` | detail; `?version=N` optional |
 | `GET` | `/documents/:id/progress` | pending / approved / corrected / carriedOver / gaps |
 | `POST` | `/values/:id/review` | `{ decision: "approved" }` or `{ decision: "corrected", value, note? }` |
-| `POST` | `/documents/:id/retry` | re-queue latest if `failed` |
+| `POST` | `/documents/:id/retry` | re-queue a `failed` version. `?version=N` selects one; otherwise the latest |
 
 ## Tests
 
@@ -121,11 +121,11 @@ pnpm test
 RUN_INTEGRATION=1 pnpm --filter @doc-review/worker test
 ```
 
-Covered heavily: evidence validation (exact + whitespace-collapsed), gaps, coercion, invoice-like carry-over, progress counts. Integration suite (when enabled) covers idempotent extract, hallucinated evidence → gap, LLM failure → `failed`, and reconciler re-queue after a missing job.
+Covered heavily: evidence validation (exact + whitespace-collapsed), gaps (including the model's reason), coercion, invoice-like carry-over, when the previous value is shown, prompt retention on LLM failure, progress counts. Integration suite (when enabled) covers idempotent extract, hallucinated evidence → gap, LLM failure → `failed`, and reconciler re-queue after a missing job.
 
 ## What was cut / next
 
-**Cut for time:** in-text quote highlighting, a full version history switcher beyond `?version=N`, Playwright e2e, second LLM provider beyond Gemini/OpenAI.
+**Cut for time:** in-text quote highlighting, Playwright e2e, second LLM provider beyond Gemini/OpenAI. Version N stays reviewable from the detail page after N+1 exists.
 
 **Next:** object storage for PDFs, SQL-aggregated list progress, higher worker concurrency, auth, OCR for scanned PDFs.
 

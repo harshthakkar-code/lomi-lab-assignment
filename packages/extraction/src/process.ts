@@ -18,7 +18,8 @@ export type ProcessedValue = {
   evidenceEnd: number | null;
   evidenceLine: string | null;
   isGap: boolean;
-  gapReason: GapReason | null;
+  /** Gap code, plus the model's reason when it gave one (`not_found: …`). */
+  gapReason: string | null;
 };
 
 /**
@@ -49,12 +50,7 @@ export function processLlmResult(
     }
 
     if (item.gap || item.value == null || item.value === "") {
-      return gap(
-        def.field,
-        fieldType,
-        "not_found",
-        item.gapReason ?? "Field not found in document",
-      );
+      return gap(def.field, fieldType, "not_found", item.gapReason);
     }
 
     const match = validateEvidence(parsedText, item.evidence);
@@ -97,7 +93,7 @@ function gap(
   fieldKey: string,
   fieldType: FieldType,
   reason: GapReason,
-  _detail?: string,
+  detail?: string | null,
 ): ProcessedValue {
   return {
     fieldKey,
@@ -109,6 +105,12 @@ function gap(
     evidenceEnd: null,
     evidenceLine: null,
     isGap: true,
-    gapReason: reason,
+    gapReason: withDetail(reason, detail),
   };
+}
+
+function withDetail(reason: GapReason, detail?: string | null): string {
+  const trimmed = detail?.trim();
+  if (!trimmed) return reason;
+  return `${reason}: ${trimmed.slice(0, 500)}`;
 }

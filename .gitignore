@@ -9,3 +9,4 @@ coverage
 data/uploads
 .DS_Store
 *.tsbuildinfo
+*.jsonl

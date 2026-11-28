@@ -49,14 +49,22 @@ export type ExtractedValueView = {
     evidence: string | null;
     isGap: boolean;
     gapReason: string | null;
+    evidenceLine?: string | null;
     review: Review | null;
   } | null;
+};
+
+export type DocumentVersionSummary = {
+  id: string;
+  number: number;
+  status: string;
 };
 
 export type DocumentDetail = {
   id: string;
   type: string;
   title: string;
+  versions: DocumentVersionSummary[];
   version: {
     id: string;
     number: number;
@@ -105,8 +113,9 @@ export function reviewValue(
   });
 }
 
-export function retryDocument(id: string) {
-  return api(`/documents/${id}/retry`, { method: "POST" });
+export function retryDocument(id: string, version?: number) {
+  const q = version != null ? `?version=${version}` : "";
+  return api(`/documents/${id}/retry${q}`, { method: "POST" });
 }
 
 export async function uploadDocument(file: File, type: string, title?: string) {
@@ -130,7 +139,10 @@ export async function uploadVersion(documentId: string, file: File) {
     body: form,
   });
   if (!res.ok) throw new Error(await res.text());
-  return res.json();
+  return res.json() as Promise<{
+    id: string;
+    version: { id: string; number: number; status: string };
+  }>;
 }
 
 export { API_URL };
