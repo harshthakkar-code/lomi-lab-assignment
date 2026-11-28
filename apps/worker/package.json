@@ -1,0 +1,29 @@
+{
+  "name": "@doc-review/worker",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsx watch src/index.ts",
+    "start": "node dist/index.js",
+    "lint": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@doc-review/db": "workspace:*",
+    "@doc-review/extraction": "workspace:*",
+    "@doc-review/shared": "workspace:*",
+    "bullmq": "^5.53.2",
+    "ioredis": "^5.6.1"
+  },
+  "devDependencies": {
+    "@testcontainers/postgresql": "^12.2.2",
+    "@testcontainers/redis": "^12.2.2",
+    "@types/node": "^22.15.30",
+    "testcontainers": "^12.2.2",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.4"
+  }
+}

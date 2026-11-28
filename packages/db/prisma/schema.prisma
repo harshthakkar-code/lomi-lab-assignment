@@ -1,0 +1,117 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum DocumentType {
+  invoice
+  lease
+  market_report
+}
+
+enum VersionStatus {
+  queued
+  extracting
+  extracted
+  failed
+}
+
+enum ReviewDecision {
+  approved
+  corrected
+}
+
+enum ExtractionRunStatus {
+  running
+  succeeded
+  failed
+}
+
+model Document {
+  id        String           @id @default(cuid())
+  type      DocumentType
+  title     String
+  createdAt DateTime         @default(now())
+  updatedAt DateTime         @updatedAt
+  versions  DocumentVersion[]
+}
+
+model DocumentVersion {
+  id             String           @id @default(cuid())
+  documentId     String
+  number         Int
+  storagePath    String
+  parsedText     String?
+  status         VersionStatus    @default(queued)
+  errorMessage   String?
+  lockedAt       DateTime?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  document       Document         @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  values         ExtractedValue[]
+  extractionRuns ExtractionRun[]
+
+  @@unique([documentId, number])
+  @@index([status])
+  @@index([documentId, number])
+}
+
+model ExtractionRun {
+  id                String              @id @default(cuid())
+  documentVersionId String
+  model             String
+  prompt            String
+  rawResponse       String?
+  status            ExtractionRunStatus @default(running)
+  errorMessage      String?
+  createdAt         DateTime            @default(now())
+  finishedAt        DateTime?
+
+  documentVersion DocumentVersion @relation(fields: [documentVersionId], references: [id], onDelete: Cascade)
+
+  @@index([documentVersionId])
+}
+
+model ExtractedValue {
+  id                String   @id @default(cuid())
+  documentVersionId String
+  fieldKey          String
+  fieldType         String
+  rawValue          String?
+  normalizedValue   String?
+  evidence          String?
+  evidenceStart     Int?
+  evidenceEnd       Int?
+  evidenceLine      String?
+  isGap             Boolean  @default(false)
+  gapReason         String?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  documentVersion DocumentVersion @relation(fields: [documentVersionId], references: [id], onDelete: Cascade)
+  review          Review?
+
+  @@unique([documentVersionId, fieldKey])
+  @@index([documentVersionId])
+}
+
+model Review {
+  id                  String         @id @default(cuid())
+  extractedValueId    String         @unique
+  decision            ReviewDecision
+  correctedValue      String?
+  note                String?
+  carriedOver         Boolean        @default(false)
+  carriedFromReviewId String?
+  createdAt           DateTime       @default(now())
+  updatedAt           DateTime       @updatedAt
+
+  extractedValue ExtractedValue @relation(fields: [extractedValueId], references: [id], onDelete: Cascade)
+  carriedFrom    Review?        @relation("CarryOver", fields: [carriedFromReviewId], references: [id], onDelete: SetNull)
+  carriedTo      Review[]       @relation("CarryOver")
+}
